@@ -76,7 +76,13 @@ impl StreamHandle {
         }));
         let audio_id = crate::audio::next_source_id();
         let recorder: crate::relay::LiveRecorder = Arc::new(Mutex::new(None));
-        let task = rt.spawn(run(spec, FrameSink::with_audio_and_recorder(slot.clone(), audio_id, recorder.clone())));
+        let pacer = {
+            let _guard = rt.enter();
+            spawn_pacer(slot.clone(), audio_id)
+        };
+        let mut sink = FrameSink::with_audio_and_recorder(slot.clone(), audio_id, recorder.clone());
+        sink.pacer = Some(pacer);
+        let task = rt.spawn(run(spec, sink));
         Self { slot, audio_id, recorder, task }
     }
 
@@ -125,6 +131,15 @@ pub struct FrameSink {
     /// For logging how long the first picture took: the stream's name, when
     /// it was asked for and how long the relay request took.
     first_frame: Option<(String, Instant, Duration)>,
+    /// Live streams: frames go through a [`crate::pacer::Pacer`] task that
+    /// shows them at an even rate. Without it (playback, tests) each frame
+    /// shows as soon as it is pushed.
+    pacer: Option<tokio::sync::mpsc::UnboundedSender<PacerMsg>>,
+}
+
+enum PacerMsg {
+    Frame(Frame),
+    Reset,
 }
 
 impl FrameSink {
@@ -142,7 +157,16 @@ impl FrameSink {
         audio_id: u64,
         recorder: crate::relay::LiveRecorder,
     ) -> Self {
-        Self { slot, audio_id, recorder, frames: 0, window_start: Instant::now(), window_frames: 0, first_frame: None }
+        Self {
+            slot,
+            audio_id,
+            recorder,
+            frames: 0,
+            window_start: Instant::now(),
+            window_frames: 0,
+            first_frame: None,
+            pacer: None,
+        }
     }
 
     /// Logs how long the next frame takes to come, from `started`.
@@ -165,24 +189,84 @@ impl FrameSink {
             self.window_frames = 0;
         }
         self.frames += 1;
-        self.window_frames += 1;
-        let elapsed = now - self.window_start;
-        let mut slot = self.slot.lock().unwrap();
-        if elapsed >= Duration::from_secs(1) {
-            slot.fps = self.window_frames as f32 / elapsed.as_secs_f32();
-            self.window_start = now;
-            self.window_frames = 0;
+        if let Some(pacer) = &self.pacer
+            && pacer.send(PacerMsg::Frame(frame.clone())).is_ok()
+        {
+            return;
         }
-        slot.frame = Some(frame);
-        slot.version += 1;
-        slot.status = Status::Live;
-        drop(slot);
-        crate::app::notify_frame();
+        show(&self.slot, frame, &mut self.window_start, &mut self.window_frames);
+    }
+
+    /// A new connection: drops frames still waiting from the last one.
+    fn reset_pacing(&self) {
+        if let Some(pacer) = &self.pacer {
+            let _ = pacer.send(PacerMsg::Reset);
+        }
     }
 
     fn set_status(&self, status: Status) {
         self.slot.lock().unwrap().status = status;
     }
+}
+
+/// Puts `frame` on screen and keeps the FPS readout.
+fn show(slot: &Mutex<Slot>, frame: Frame, window_start: &mut Instant, window_frames: &mut u32) {
+    let now = Instant::now();
+    *window_frames += 1;
+    let elapsed = now - *window_start;
+    let mut slot = slot.lock().unwrap();
+    if elapsed >= Duration::from_secs(1) {
+        slot.fps = *window_frames as f32 / elapsed.as_secs_f32();
+        *window_start = now;
+        *window_frames = 0;
+    }
+    slot.frame = Some(frame);
+    slot.version += 1;
+    slot.status = Status::Live;
+    drop(slot);
+    crate::app::notify_frame();
+}
+
+/// Runs a [`crate::pacer::Pacer`] for one live stream until its sender drops.
+fn spawn_pacer(slot: Arc<Mutex<Slot>>, audio_id: u64) -> tokio::sync::mpsc::UnboundedSender<PacerMsg> {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut pacer = crate::pacer::Pacer::new();
+        let mut window_start = Instant::now();
+        let mut window_frames = 0u32;
+        let mut first = true;
+        loop {
+            let (frame, wake) = pacer.poll(Instant::now());
+            if let Some(frame) = frame {
+                if first {
+                    // The FPS window starts at the first picture.
+                    first = false;
+                    window_start = Instant::now();
+                    window_frames = 0;
+                }
+                show(&slot, frame, &mut window_start, &mut window_frames);
+                // Hold back the sound by as much as the picture, so they stay together.
+                crate::audio::set_live_delay(audio_id, pacer.delay());
+                continue;
+            }
+            let msg = match wake {
+                Some(at) => tokio::select! {
+                    msg = rx.recv() => msg,
+                    () = tokio::time::sleep_until(at.into()) => continue,
+                },
+                None => rx.recv().await,
+            };
+            match msg {
+                Some(PacerMsg::Frame(frame)) => pacer.push(Instant::now(), frame),
+                Some(PacerMsg::Reset) => {
+                    pacer.reset();
+                    first = true;
+                }
+                None => return,
+            }
+        }
+    });
+    tx
 }
 
 async fn run(spec: StreamSpec, mut sink: FrameSink) {
@@ -192,6 +276,7 @@ async fn run(spec: StreamSpec, mut sink: FrameSink) {
 
     loop {
         sink.set_status(Status::Connecting);
+        sink.reset_pacing();
         let frames_before = sink.frames;
         let reason = match ffmpeg::run(&spec, &mut sink).await {
             Ok(()) => crate::i18n::pick("Stream ended", "Yayın sona erdi").to_string(),
@@ -211,6 +296,7 @@ async fn run(spec: StreamSpec, mut sink: FrameSink) {
         } else {
             format!("{reason} — retrying in {}s", backoff.as_secs())
         };
+        sink.reset_pacing();
         sink.set_status(Status::Retrying(retry_msg));
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(MAX_BACKOFF);

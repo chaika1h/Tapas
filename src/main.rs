@@ -10,6 +10,7 @@ mod config;
 mod ffmpeg;
 mod i18n;
 mod live_decode;
+mod pacer;
 mod pictures;
 mod playback;
 mod ptz;

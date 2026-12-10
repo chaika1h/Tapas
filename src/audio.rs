@@ -8,7 +8,7 @@
 //! with audio codecs, keeps memory overhead near zero when muted, and keeps
 //! the demuxer/decoder reusable across platforms.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 use symphonia_codec_aac::AacDecoder;
@@ -19,6 +19,9 @@ use symphonia_core::formats::Packet;
 /// Only one camera or playback stream plays sound at a time. `0` means muted.
 static ACTIVE_SOURCE: AtomicU64 = AtomicU64::new(0);
 static NEXT_SOURCE_ID: AtomicU64 = AtomicU64::new(1);
+/// How much sound to buffer before playing, in ms (0: the default). The
+/// active live stream sets it to match the delay of its picture.
+static LIVE_DELAY_MS: AtomicU32 = AtomicU32::new(0);
 static SINK: LazyLock<Mutex<platform::Sink>> = LazyLock::new(|| Mutex::new(platform::Sink::new()));
 
 /// Allocates a unique non-zero audio source id for a stream or playback.
@@ -32,6 +35,7 @@ pub fn set_active(source_id: Option<u64>) {
     let next = source_id.unwrap_or(0);
     let prev = ACTIVE_SOURCE.swap(next, Ordering::SeqCst);
     if prev != next {
+        LIVE_DELAY_MS.store(0, Ordering::Relaxed);
         if let Ok(mut sink) = SINK.lock() {
             if next == 0 {
                 sink.close();
@@ -77,6 +81,23 @@ pub fn shutdown() {
     ACTIVE_SOURCE.store(0, Ordering::SeqCst);
     if let Ok(mut sink) = SINK.lock() {
         sink.close();
+    }
+}
+
+/// Sets how far a live stream's picture is held back (see
+/// [`crate::pacer`]), so its sound is held back as much and stays in sync.
+pub fn set_live_delay(source_id: u64, delay: std::time::Duration) {
+    if is_active(source_id) {
+        LIVE_DELAY_MS.store(delay.as_millis().min(5000) as u32, Ordering::Relaxed);
+    }
+}
+
+/// Sound buffered before playing starts (and again after running dry).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn preroll_ms() -> usize {
+    match LIVE_DELAY_MS.load(Ordering::Relaxed) {
+        0 => 100,
+        ms => (ms as usize).clamp(100, 2500),
     }
 }
 
@@ -516,13 +537,14 @@ mod platform {
 
     use windows_sys::Win32::Media::Audio::{
         CALLBACK_NULL, HWAVEOUT, WAVE_FORMAT_PCM, WAVE_MAPPER, WAVEFORMATEX, WAVEHDR, WHDR_DONE,
-        waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutReset, waveOutUnprepareHeader,
-        waveOutWrite,
+        waveOutClose, waveOutOpen, waveOutPause, waveOutPrepareHeader, waveOutReset, waveOutRestart,
+        waveOutUnprepareHeader, waveOutWrite,
     };
     use windows_sys::Win32::Media::MMSYSERR_NOERROR;
 
-    /// Maximum buffered audio per stream (~400 ms) so live audio stays in sync.
-    const MAX_BUFFERED_MS: usize = 400;
+    /// Sound buffered beyond twice the preroll (plus this) is dropped, so a
+    /// burst after a stall cannot build up seconds of delay.
+    const SLACK_MS: usize = 300;
 
     struct WaveChunk {
         _samples: Vec<i16>,
@@ -534,6 +556,10 @@ mod platform {
         sample_rate: u32,
         queued: VecDeque<WaveChunk>,
         queued_samples: usize,
+        /// Paused, gathering [`super::preroll_ms`] of sound before playing.
+        /// Sound from the relay comes in bursts; starting on the first scrap
+        /// ran dry before the next burst and stuttered.
+        prerolling: bool,
     }
 
     // SAFETY: `Sink` is only ever accessed through `SINK: Mutex<Sink>`.
@@ -546,6 +572,7 @@ mod platform {
                 sample_rate: 0,
                 queued: VecDeque::new(),
                 queued_samples: 0,
+                prerolling: false,
             }
         }
 
@@ -573,6 +600,7 @@ mod platform {
             }
             self.handle = handle;
             self.sample_rate = sample_rate;
+            self.pause();
             true
         }
 
@@ -597,12 +625,25 @@ mod platform {
             }
         }
 
+        fn pause(&mut self) {
+            unsafe {
+                waveOutPause(self.handle);
+            }
+            self.prerolling = true;
+        }
+
         pub fn write(&mut self, sample_rate: u32, samples: &[i16]) {
             if !self.open(sample_rate) {
                 return;
             }
             self.reap();
-            let max_samples = (sample_rate as usize * MAX_BUFFERED_MS) / 1000;
+            if !self.prerolling && self.queued.is_empty() {
+                // Ran dry: gather a full preroll again rather than play
+                // scraps between silences.
+                self.pause();
+            }
+            let preroll = sample_rate as usize * super::preroll_ms() / 1000;
+            let max_samples = 2 * preroll + sample_rate as usize * SLACK_MS / 1000;
             if self.queued_samples > max_samples {
                 // Drop excess to prevent multi-second latency build-up.
                 return;
@@ -633,6 +674,12 @@ mod platform {
             }
             self.queued_samples += owned.len();
             self.queued.push_back(WaveChunk { _samples: owned, hdr });
+            if self.prerolling && self.queued_samples >= preroll {
+                unsafe {
+                    waveOutRestart(self.handle);
+                }
+                self.prerolling = false;
+            }
         }
 
         pub fn reset(&mut self) {
@@ -649,6 +696,7 @@ mod platform {
                 }
             }
             self.queued_samples = 0;
+            self.pause();
         }
 
         pub fn close(&mut self) {
